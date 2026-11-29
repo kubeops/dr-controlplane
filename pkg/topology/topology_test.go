@@ -122,7 +122,7 @@ func TestDeriveAcceptsMembersWithoutReplicaIndices(t *testing.T) {
 	app := func(c string) appsv1.DistributionRule {
 		return appsv1.DistributionRule{ClusterName: c, Role: appsv1.DCRoleMember}
 	}
-	topo, errs := Derive([]*appsv1.PlacementPolicy{pp("orders-app", fp, app("dc-a"), app("dc-b"), arbiter("dc-c"))})
+	topo, errs := Derive([]*appsv1.PlacementPolicy{pp("orders-app", fp, app("dc-a"), app("dc-b"), arbiter("dc-w"))})
 	if len(errs) != 0 {
 		t.Fatalf("a policy without replicaIndices was rejected: %v", errs)
 	}
