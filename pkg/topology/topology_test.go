@@ -113,3 +113,37 @@ func TestValidateSpreadRejectsTwoRegions(t *testing.T) {
 		t.Fatalf("expected spread validation to fail with only two regions")
 	}
 }
+
+// A CattleSet's PlacementPolicy has no replicaIndices (a stateless application
+// has none). Its scope must still get a Lease, or the application can never
+// follow its database (found on the 2026-11-28 lab drill).
+func TestDeriveAcceptsMembersWithoutReplicaIndices(t *testing.T) {
+	fp := &appsv1.FailoverPolicy{Mode: appsv1.FailoverModeTwoDC, FailoverGroupRef: &core.LocalObjectReference{Name: "orders-app"}}
+	app := func(c string) appsv1.DistributionRule {
+		return appsv1.DistributionRule{ClusterName: c, Role: appsv1.DCRoleMember}
+	}
+	topo, errs := Derive([]*appsv1.PlacementPolicy{pp("orders-app", fp, app("dc-a"), app("dc-b"), arbiter("dc-c"))})
+	if len(errs) != 0 {
+		t.Fatalf("a policy without replicaIndices was rejected: %v", errs)
+	}
+	if st := topo.Scopes["primary-dc-orders-app"]; st == nil || strings.Join(st.Members, ",") != "dc-a,dc-b" {
+		t.Fatalf("scope primary-dc-orders-app = %+v, want members dc-a,dc-b", st)
+	}
+}
+
+// The topology rules still apply without the indices.
+func TestValidateForLeaseKeepsTopologyRules(t *testing.T) {
+	two := &appsv1.FailoverPolicy{Mode: appsv1.FailoverModeTwoDC}
+	cases := map[string]*appsv1.PlacementPolicy{
+		"one member":          pp("x", two, member("dc-a"), arbiter("dc-c")),
+		"TwoDC no arbiter":    pp("x", two, member("dc-a"), member("dc-b")),
+		"unknown role":        pp("x", two, member("dc-a"), member("dc-b"), appsv1.DistributionRule{ClusterName: "dc-c", Role: "Observer"}),
+		"empty group ref":     pp("x", &appsv1.FailoverPolicy{Mode: appsv1.FailoverModeTwoDC, FailoverGroupRef: &core.LocalObjectReference{}}, member("dc-a"), member("dc-b"), arbiter("dc-c")),
+		"ThreeDC two members": pp("x", &appsv1.FailoverPolicy{Mode: appsv1.FailoverModeThreeDC}, member("dc-a"), member("dc-b"), arbiter("dc-c")),
+	}
+	for name, p := range cases {
+		if _, errs := Derive([]*appsv1.PlacementPolicy{p}); len(errs) == 0 {
+			t.Errorf("%s: accepted, want rejected", name)
+		}
+	}
+}
