@@ -69,7 +69,7 @@ func (a *Agent) reconcileOverrides(ctx context.Context) {
 
 	for name, st := range snapshot {
 		active := a.localOverrideActive(ctx, name)
-		a.reconcileOverrideHold(ctx, name, st.dc, st.overrideHold, active)
+		a.reconcileOverrideHold(ctx, name, st.lastHolder, st.overrideHold, active)
 	}
 }
 

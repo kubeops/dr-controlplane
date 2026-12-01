@@ -50,6 +50,14 @@ const (
 	// target acquires. Cleared once the target holds the Lease.
 	AnnHandoffTo = "dr.open-cluster-management.io/handoff-to"
 
+	// AnnHandoffReady is the handoff target's acknowledgement: the target DC's own
+	// agent sets it to its DC name once it will actually contend for the Lease
+	// (it is a Member, it carries no standby-hold, and no break glass pin names
+	// another DC). The holder releases for a handoff only when this equals
+	// AnnHandoffTo, so a target that cannot take the Lease never leaves the scope
+	// with no holder. Cleared together with AnnHandoffTo.
+	AnnHandoffReady = "dr.open-cluster-management.io/handoff-ready"
+
 	// AnnScope records the trigger scope (Global or the group name) for observability.
 	AnnScope = "dr.open-cluster-management.io/scope"
 
