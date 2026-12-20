@@ -63,6 +63,57 @@ func (st *ScopeTopology) ValidateSpread(regionOf func(string) string) error {
 	return nil
 }
 
+// validateForLease checks what a primary DC Lease depends on: the roles, the
+// number of Members, the failover mode and the group reference.
+//
+// It deliberately does not call ClusterSpreadConstraint.Validate. That one also
+// requires replicaIndices on every Member and Witness rule, which is a rule about
+// how a PetSet spreads its pods, not about DC failover. A PlacementPolicy that is
+// not a PetSet's (a CattleSet's: a stateless application has no replica
+// indices) was rejected by it, so its scope never got a Lease and the
+// application could never follow its database. The PetSet webhook still enforces
+// the indices for PetSets.
+func validateForLease(c *appsv1.ClusterSpreadConstraint) error {
+	if c == nil || c.FailoverPolicy == nil {
+		return nil
+	}
+	// Everything petset's Validate checks, minus the replicaIndices rules, so no
+	// policy that was accepted before is rejected now.
+	members, others := 0, 0
+	for i := range c.DistributionRules {
+		r := &c.DistributionRules[i]
+		switch r.Role {
+		case "", appsv1.DCRoleMember:
+			members++
+		case appsv1.DCRoleArbiter, appsv1.DCRoleWitness:
+			others++
+		default:
+			return fmt.Errorf("distributionRule for cluster %q has unknown role %q", r.ClusterName, r.Role)
+		}
+	}
+	if members < 2 {
+		return fmt.Errorf("DC/DR requires at least two Member data centers, found %d", members)
+	}
+	fp := c.FailoverPolicy
+	if fp.FailoverGroupRef != nil && fp.FailoverGroupRef.Name == "" {
+		return fmt.Errorf("failoverGroupRef.name must not be empty")
+	}
+	switch fp.Mode {
+	case "":
+	case appsv1.FailoverModeTwoDC:
+		if members != 2 || others < 1 {
+			return fmt.Errorf("mode TwoDC requires exactly two Members and at least one Arbiter or Witness, found members=%d others=%d", members, others)
+		}
+	case appsv1.FailoverModeThreeDC:
+		if members < 3 {
+			return fmt.Errorf("mode ThreeDC requires at least three Members, found %d", members)
+		}
+	default:
+		return fmt.Errorf("mode must be TwoDC or ThreeDC, got %q", fp.Mode)
+	}
+	return nil
+}
+
 // Topology is the resolved set of scopes, keyed by their primary DC Lease name.
 type Topology struct {
 	Scopes map[string]*ScopeTopology
@@ -78,7 +129,7 @@ func (t *Topology) add(pp *appsv1.PlacementPolicy) error {
 	if csc == nil || csc.FailoverPolicy == nil {
 		return nil
 	}
-	if err := csc.Validate(); err != nil {
+	if err := validateForLease(csc); err != nil {
 		return fmt.Errorf("PlacementPolicy %q: %w", pp.Name, err)
 	}
 

@@ -59,7 +59,8 @@ func renderAgent(t *testing.T, opts AgentOptions) []metav1.Object {
 	mca := &addonv1alpha1.ManagedClusterAddOn{
 		ObjectMeta: metav1.ObjectMeta{Name: AddonName, Namespace: "dc-a"},
 		Spec: addonv1alpha1.ManagedClusterAddOnSpec{
-			InstallNamespace: addonfactory.AddonDefaultInstallNamespace,
+			// Deprecated, but the CRD still defaults it: the test must set it.
+			InstallNamespace: addonfactory.AddonDefaultInstallNamespace, //nolint:staticcheck
 		},
 	}
 
