@@ -49,6 +49,7 @@ type Agent struct {
 	electors    map[string]*scopeElector // keyed by primary Lease name
 	holders     map[string]markerState   // keyed by primary Lease name
 	standbyHold map[string]bool          // keyed by primary Lease name, see standbyhold.go
+	handoffNote map[string]string        // keyed by primary Lease name, last logged handoff state (noteHandoff)
 
 	// lastHealthOK is the UnixNano of the last SUCCESSFUL health Lease renewal, i.e. the
 	// last time this agent could actually reach the coordination control plane. Seeded at
@@ -169,6 +170,19 @@ type markerState struct {
 	renew        time.Time
 	quiesce      string
 	overrideHold string
+	// lastHolder is the last NON-EMPTY holder observed for the scope. dc above is
+	// the Lease as it is now and may be empty while a Lease is between holders;
+	// the break glass "last known primary DC" check must not forget the DC that
+	// held it just because the Lease is momentarily unheld.
+	lastHolder string
+}
+
+// lastNonEmptyHolder keeps prev while the Lease has no holder.
+func lastNonEmptyHolder(prev, holder string) string {
+	if holder != "" {
+		return holder
+	}
+	return prev
 }
 
 // New builds an Agent. aux is an optional second clientset for the
@@ -185,6 +199,7 @@ func New(opts Options, cs, aux kubernetes.Interface, metrics *Metrics) *Agent {
 		electors:    map[string]*scopeElector{},
 		holders:     map[string]markerState{},
 		standbyHold: map[string]bool{},
+		handoffNote: map[string]string{},
 	}
 	a.noteHealthOK()
 	return a
@@ -325,17 +340,45 @@ func (a *Agent) reconcile(l *coordinationv1.Lease) {
 	// replicas fall through to the holders update below so their observation
 	// stays warm for takeover.
 	if a.isWriter.Load() {
-		contend := desiredContend(isMember, handoffTo, holder, a.opts.DCName, handoffTargetIsMember, overrideHold, standbyHold, followDC, followIsMember)
+		// The handoff target acknowledges before anything moves (see handoffAck):
+		// it says whether it will actually contend once the holder steps aside.
+		ack := l.Annotations[leases.AnnHandoffReady]
+		ready, want, changed := handoffAck(handoffTo, a.opts.DCName, handoffTargetIsMember, standbyHold, overrideHold, ack)
+		if changed {
+			a.patchHandoffReady(a.rootCtx, l.Name, want)
+			ack = want
+		}
+		if handoffTo == a.opts.DCName && handoffTargetIsMember {
+			if !ready {
+				a.noteHandoff(l.Name, "refused", "DC-DR handoff to this DC refused: this DC will not contend for the Lease (standby-hold present, or a break glass pin names another DC); the holder keeps the Lease. Remove the hold or the handoff-to annotation",
+					"dcdr.standbyHold", standbyHold, "dcdr.overrideHold", overrideHold)
+			}
+		}
+		handoffReady := handoffTo != "" && ack == handoffTo
+
+		contend := desiredContend(isMember, handoffTo, holder, a.opts.DCName, handoffTargetIsMember, handoffReady, overrideHold, standbyHold, followDC, followIsMember)
 		a.electorFor(scope, l.Name).setDesired(contend)
 
 		// A coordinated handoff is the only path that actively moves the Lease: the
-		// holder steps aside by releasing it exactly once, after its elector has been
-		// paused just above (desiredContend is false for the holder while a handoff
-		// to another Member is pending). Nothing else releases, ever; on every other
-		// path (agent restarts, member changes, override or standby holds) the Lease
-		// moves only by expiring after the holder stops renewing it.
-		if handoffTo != "" && handoffTargetIsMember && handoffTo != a.opts.DCName && holder == a.opts.DCName {
+		// holder steps aside by releasing it exactly once, after the target has
+		// acknowledged and the holder's elector has been paused just above
+		// (desiredContend is false for the holder once the handoff is acknowledged).
+		// Nothing else releases, ever; on every other path (agent restarts, member
+		// changes, override or standby holds) the Lease moves only by expiring after
+		// the holder stops renewing it. Under a break glass pin a handoff is ignored.
+		if shouldReleaseForHandoff(handoffTo, holder, a.opts.DCName, handoffTargetIsMember, handoffReady, overrideHold) {
 			a.releaseForHandoff(a.rootCtx, l.Name, handoffTo)
+		} else if handoffTo != "" && handoffTargetIsMember && handoffTo != a.opts.DCName && holder == a.opts.DCName {
+			if overrideHold != "" {
+				a.noteHandoff(l.Name, "override", "DC-DR handoff ignored: a break glass override pins this scope; the Lease does not move while the override stands",
+					"dcdr.handoffTo", handoffTo, "dcdr.overrideHold", overrideHold)
+			} else {
+				a.noteHandoff(l.Name, "waiting", "DC-DR handoff pending: keeping the Lease until the target acknowledges it will take it",
+					"dcdr.handoffTo", handoffTo)
+			}
+		}
+		if handoffTo == "" {
+			a.noteHandoff(l.Name, "", "")
 		}
 	}
 
@@ -351,7 +394,8 @@ func (a *Agent) reconcile(l *coordinationv1.Lease) {
 	// DC's coordinator can hold its primary read only while the target catches up.
 	quiesce := l.Annotations[leases.AnnQuiesce]
 	a.mu.Lock()
-	a.holders[l.Name] = markerState{dc: holder, renew: renew, quiesce: quiesce, overrideHold: overrideHold}
+	a.holders[l.Name] = markerState{dc: holder, renew: renew, quiesce: quiesce, overrideHold: overrideHold,
+		lastHolder: lastNonEmptyHolder(a.holders[l.Name].lastHolder, holder)}
 	a.mu.Unlock()
 
 	// Once the target holds the Lease, the holder clears the handoff annotation
@@ -359,6 +403,32 @@ func (a *Agent) reconcile(l *coordinationv1.Lease) {
 	if a.isWriter.Load() && handoffTo != "" && holder == handoffTo && holder == a.opts.DCName {
 		a.clearHandoff(a.rootCtx, l.Name)
 	}
+}
+
+// noteHandoff logs a handoff state for a scope once per change instead of on every
+// Lease event (renewals arrive every few seconds). An empty state resets it.
+func (a *Agent) noteHandoff(name, state, msg string, kv ...any) {
+	a.mu.Lock()
+	prev := a.handoffNote[name]
+	if prev == state {
+		a.mu.Unlock()
+		return
+	}
+	if state == "" {
+		delete(a.handoffNote, name)
+	} else {
+		a.handoffNote[name] = state
+	}
+	a.mu.Unlock()
+	if state == "" {
+		return
+	}
+	kv = append([]any{"dcdr.scope", name, "dcdr.dc", a.opts.DCName}, kv...)
+	if state == "waiting" {
+		klog.InfoS(msg, kv...)
+		return
+	}
+	klog.ErrorS(nil, msg, kv...)
 }
 
 func (a *Agent) electorFor(scope leases.Scope, name string) *scopeElector {

@@ -73,16 +73,20 @@ import (
 //     with no possible primary.
 //   - Normally (no pin, no hold) a Member contends.
 //   - During a handoff to another Member, a Member pauses so the target can
-//     acquire. If this DC currently holds the Lease, the reconcile additionally
-//     releases it once via releaseForHandoff (elector stops never release on
-//     their own, see election.go).
+//     acquire. The current holder pauses and releases (releaseForHandoff,
+//     elector stops never release on their own, see election.go) only once the
+//     target has acknowledged with leases.AnnHandoffReady (handoffReady). Until
+//     then the holder keeps contending and renewing: a target that will not
+//     contend (standby-hold, a break glass pin elsewhere, its agent down) must
+//     never leave the scope with no holder, because an unheld Lease stales every
+//     DC's marker and fences the active primary read only.
 //   - The handoff target contends eagerly. Once the target holds the Lease the
 //     handoff is complete and everyone resumes normal contention.
 //   - A handoff whose target is not a Member (a stale annotation, or a Member
 //     removed from the set mid handoff) is ignored. Otherwise every Member would
 //     pause for a target that can never acquire, leaving the scope with no
 //     primary at all.
-func desiredContend(isMember bool, handoffTo, holder, dc string, handoffTargetIsMember bool, overrideHold string, standbyHold bool, followDC string, followIsMember bool) bool {
+func desiredContend(isMember bool, handoffTo, holder, dc string, handoffTargetIsMember, handoffReady bool, overrideHold string, standbyHold bool, followDC string, followIsMember bool) bool {
 	if !isMember {
 		return false
 	}
@@ -95,6 +99,9 @@ func desiredContend(isMember bool, handoffTo, holder, dc string, handoffTargetIs
 	if handoffTo == dc && handoffTargetIsMember {
 		return true
 	}
+	if holder == dc && handoffTo != "" && handoffTargetIsMember && !handoffReady {
+		return true
+	}
 	if followDC != "" && followIsMember && followDC != dc && holder != dc {
 		return false
 	}
@@ -105,6 +112,41 @@ func desiredContend(isMember bool, handoffTo, holder, dc string, handoffTargetIs
 		return true
 	}
 	return false
+}
+
+// shouldReleaseForHandoff reports whether this DC, as the current holder, must
+// step aside now for a coordinated handoff: the target is another Member, it has
+// acknowledged (handoffReady), and no break glass pin stands. A break glass pin
+// freezes the scope (the docs promise it cannot fail over while the override
+// stands), so a handoff requested under it is ignored, not executed.
+func shouldReleaseForHandoff(handoffTo, holder, dc string, handoffTargetIsMember, handoffReady bool, overrideHold string) bool {
+	return handoffTo != "" && handoffTargetIsMember && handoffTo != dc && holder == dc && handoffReady && overrideHold == ""
+}
+
+// handoffAck decides this DC's acknowledgement of a handoff that names it. ready
+// is whether this DC will contend for the Lease once the holder releases it: it
+// is a Member target, carries no standby-hold, and no break glass pin names
+// another DC. want is the value AnnHandoffReady should have (this DC's name, or
+// empty to withdraw an acknowledgement this DC gave); changed reports whether a
+// write is needed. A DC only ever writes or clears its own name, never another
+// DC's acknowledgement.
+func handoffAck(handoffTo, dc string, handoffTargetIsMember, standbyHold bool, overrideHold, current string) (ready bool, want string, changed bool) {
+	if handoffTo != dc || !handoffTargetIsMember {
+		// Not (or no longer) the target: withdraw an acknowledgement this DC left
+		// behind, so a later handoff cannot be released on a stale "ready".
+		if current == dc {
+			return false, "", true
+		}
+		return false, current, false
+	}
+	ready = !standbyHold && (overrideHold == "" || overrideHold == dc)
+	if ready {
+		return true, dc, current != dc
+	}
+	if current == dc {
+		return false, "", true
+	}
+	return false, current, false
 }
 
 func holderOf(l *coordinationv1.Lease) string {
@@ -146,12 +188,38 @@ func (a *Agent) releaseForHandoff(ctx context.Context, name, handoffTo string) {
 	klog.InfoS("released primary DC Lease for coordinated handoff", "dcdr.scope", name, "dcdr.dc", a.opts.DCName, "dcdr.handoffTo", handoffTo)
 }
 
-// clearHandoff removes the handoff annotation once the target holds the Lease.
+// patchHandoffReady sets this DC's handoff acknowledgement, or removes it when
+// value is empty. Same merge patch shape as clearHandoff.
+func (a *Agent) patchHandoffReady(ctx context.Context, name, value string) {
+	var ann any
+	if value != "" {
+		ann = value
+	}
+	raw, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{"annotations": map[string]any{leases.AnnHandoffReady: ann}},
+	})
+	if err != nil {
+		return
+	}
+	if _, err := a.cs.CoordinationV1().Leases(a.opts.Namespace).
+		Patch(ctx, name, types.MergePatchType, raw, metav1.PatchOptions{}); err != nil {
+		klog.V(3).ErrorS(err, "failed to patch handoff acknowledgement", "dcdr.scope", name)
+		return
+	}
+	if value != "" {
+		klog.InfoS("acknowledged coordinated handoff to this DC, will acquire once the holder releases", "dcdr.scope", name, "dcdr.dc", a.opts.DCName)
+	} else {
+		klog.InfoS("withdrew handoff acknowledgement, this DC can no longer take the Lease", "dcdr.scope", name, "dcdr.dc", a.opts.DCName)
+	}
+}
+
+// clearHandoff removes the handoff annotations once the target holds the Lease.
 func (a *Agent) clearHandoff(ctx context.Context, name string) {
 	patch := map[string]any{
 		"metadata": map[string]any{
 			"annotations": map[string]any{
-				leases.AnnHandoffTo: nil,
+				leases.AnnHandoffTo:    nil,
+				leases.AnnHandoffReady: nil,
 			},
 		},
 	}
