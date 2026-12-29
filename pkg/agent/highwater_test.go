@@ -164,23 +164,6 @@ func TestHighWaterMirrorDecision(t *testing.T) {
 			want:    map[string]string{"demo.pg": "v1"},
 		},
 		{
-			name:    "report older than the max report age: left out",
-			holder:  "dc-a",
-			reports: []highWaterReport{rep("demo.pg", "dc-a", "v1", now.Add(-highWaterMaxReportAge-time.Second))},
-		},
-		{
-			name:    "report exactly at the max report age: kept",
-			holder:  "dc-a",
-			reports: []highWaterReport{rep("demo.pg", "dc-a", "v1", now.Add(-highWaterMaxReportAge))},
-			want:    map[string]string{"demo.pg": "v1"},
-		},
-		{
-			name:     "stale report of a deleted database is not put back",
-			holder:   "dc-a",
-			observed: map[string]string{},
-			reports:  []highWaterReport{rep("demo.deleted", "dc-a", "d1", now.Add(-time.Hour))},
-		},
-		{
 			name:    "report naming another DC: left out",
 			holder:  "dc-a",
 			reports: []highWaterReport{rep("demo.pg", "dc-b", "v1", fresh)},
@@ -202,6 +185,26 @@ func TestHighWaterMirrorDecision(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := highWaterMirrorDecision(tc.holder, "dc-a", acquired, tc.observed, tc.reports, tc.lastPatch, now)
+			if !maps.Equal(got, tc.want) {
+				t.Fatalf("highWaterMirrorDecision = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// Report age, tested on a Lease without an acquireTime so only the age
+	// guard applies.
+	ageCases := []struct {
+		name string
+		at   time.Time
+		want map[string]string
+	}{
+		{"older than the max report age: left out", now.Add(-highWaterMaxReportAge - time.Second), nil},
+		{"exactly at the max report age: kept", now.Add(-highWaterMaxReportAge), map[string]string{"demo.pg": "v1"}},
+		{"a deleted database's report an hour old is not put back", now.Add(-time.Hour), nil},
+	}
+	for _, tc := range ageCases {
+		t.Run("age/"+tc.name, func(t *testing.T) {
+			got := highWaterMirrorDecision("dc-a", "dc-a", time.Time{}, nil, []highWaterReport{rep("demo.pg", "dc-a", "v1", tc.at)}, time.Time{}, now)
 			if !maps.Equal(got, tc.want) {
 				t.Fatalf("highWaterMirrorDecision = %v, want %v", got, tc.want)
 			}
