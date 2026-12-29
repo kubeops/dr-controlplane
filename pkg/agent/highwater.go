@@ -234,7 +234,8 @@ func markerData(cur, base, hw map[string]string) (map[string]string, bool) {
 // only on the writer replica, from the projector tick.
 func (a *Agent) reconcileHighWater(ctx context.Context) {
 	var list core.ConfigMapList
-	if err := a.spoke.List(ctx, &list,
+	if err := a.spoke.List(
+		ctx, &list,
 		client.InNamespace(a.opts.MarkerNamespace),
 		client.MatchingLabels{leases.HighWaterConfigMapLabel: "true"},
 	); err != nil {
