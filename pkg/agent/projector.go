@@ -52,7 +52,8 @@ const (
 // same tick it also reconciles the break glass override-hold Lease annotation
 // against this DC's local override ConfigMap (see override.go, A43(c)), and
 // refreshes this DC's cached standby-hold state against its local standby-hold
-// ConfigMap (see standbyhold.go, A44).
+// ConfigMap (see standbyhold.go, A44), and mirrors this DC's high-water reports
+// onto the Leases it holds (see highwater.go).
 //
 // Runs only on the writer replica (writer.go); all spoke reads go through the
 // writer manager's cached client.
@@ -73,6 +74,7 @@ func (a *Agent) runProjector(ctx context.Context) {
 			a.projectMarkers(ctx)
 			a.reconcileOverrides(ctx)
 			a.reconcileStandbyHold(ctx)
+			a.reconcileHighWater(ctx)
 		}
 	}
 }
@@ -97,7 +99,7 @@ func (a *Agent) upsertMarker(ctx context.Context, name string, st markerState) e
 	if !st.renew.IsZero() {
 		renew = st.renew.UTC().Format(time.RFC3339)
 	}
-	data := map[string]string{
+	base := map[string]string{
 		MarkerKeyActiveDC: st.dc,
 		MarkerKeyRenew:    renew,
 		MarkerKeyQuiesce:  st.quiesce,
@@ -111,8 +113,8 @@ func (a *Agent) upsertMarker(ctx context.Context, name string, st markerState) e
 				Namespace: a.opts.MarkerNamespace,
 				Labels:    map[string]string{markerManagedByLabel: markerManagedByValue},
 			},
-			Data: data,
 		}
+		cm.Data, _ = markerData(nil, base, st.hw)
 		return a.spoke.Create(ctx, cm)
 	}
 	if err != nil {
@@ -130,9 +132,8 @@ func (a *Agent) upsertMarker(ctx context.Context, name string, st markerState) e
 			return nil
 		}
 	}
-	if cur.Data[MarkerKeyActiveDC] == data[MarkerKeyActiveDC] &&
-		cur.Data[MarkerKeyRenew] == data[MarkerKeyRenew] &&
-		cur.Data[MarkerKeyQuiesce] == data[MarkerKeyQuiesce] {
+	data, changed := markerData(cur.Data, base, st.hw)
+	if !changed {
 		return nil
 	}
 	cur.Data = data
