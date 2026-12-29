@@ -208,6 +208,9 @@ func (c *Controller) ensureLease(ctx context.Context, name string, st *ScopeTopo
 
 	cur, err := cl.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
+		if st.InitialActiveDC != "" {
+			ann[leases.AnnInitialDC] = st.InitialActiveDC
+		}
 		l := &coordinationv1.Lease{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        name,
@@ -219,17 +222,31 @@ func (c *Controller) ensureLease(ctx context.Context, name string, st *ScopeTopo
 		if _, err := cl.Create(ctx, l, metav1.CreateOptions{}); err != nil {
 			return err
 		}
-		klog.InfoS("created primary DC Lease", "lease", name, "members", ann[leases.AnnMemberDCs])
+		klog.InfoS("created primary DC Lease", "lease", name, "members", ann[leases.AnnMemberDCs], "initialDC", ann[leases.AnnInitialDC])
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 
+	stamp := shouldStampInitialDC(cur, st.InitialActiveDC)
+	if stamp {
+		ann[leases.AnnInitialDC] = st.InitialActiveDC
+	} else if have := cur.Annotations[leases.AnnInitialDC]; st.InitialActiveDC != "" && have != st.InitialActiveDC {
+		klog.V(2).InfoS("not changing the primary DC Lease initial-dc: it is stamped once, at creation or before the Lease is first held",
+			"lease", name, "initialDC", have, "placementPolicies", st.InitialActiveDC)
+	}
+
 	if annotationsContain(cur.Annotations, ann) {
 		return nil
 	}
-	patch := map[string]any{"metadata": map[string]any{"annotations": ann}}
+	meta := map[string]any{"annotations": ann}
+	if stamp && cur.ResourceVersion != "" {
+		// Precondition on the version read above, so an agent that acquires the
+		// Lease in between makes this patch fail instead of stamping a held Lease.
+		meta["resourceVersion"] = cur.ResourceVersion
+	}
+	patch := map[string]any{"metadata": meta}
 	raw, err := json.Marshal(patch)
 	if err != nil {
 		return err
@@ -237,8 +254,26 @@ func (c *Controller) ensureLease(ctx context.Context, name string, st *ScopeTopo
 	if _, err := cl.Patch(ctx, name, types.MergePatchType, raw, metav1.PatchOptions{}); err != nil {
 		return err
 	}
-	klog.InfoS("updated primary DC Lease members", "lease", name, "members", ann[leases.AnnMemberDCs])
+	klog.InfoS("updated primary DC Lease annotations", "lease", name, "members", ann[leases.AnnMemberDCs], "initialDC", ann[leases.AnnInitialDC])
 	return nil
+}
+
+// shouldStampInitialDC reports whether ensureLease may write the initial-dc
+// annotation on an existing Lease: only when the scope has a value, the Lease
+// has none yet, it was never held (no holderIdentity and no acquireTime; a
+// handoff release always sets acquireTime) and the scope is not bootstrapped.
+// Once written, initial-dc is never changed here; only the CLI rewrites it.
+func shouldStampInitialDC(l *coordinationv1.Lease, initialDC string) bool {
+	if initialDC == "" || l == nil {
+		return false
+	}
+	if l.Annotations[leases.AnnInitialDC] != "" || l.Annotations[leases.AnnBootstrapComplete] != "" {
+		return false
+	}
+	if l.Spec.HolderIdentity != nil && *l.Spec.HolderIdentity != "" {
+		return false
+	}
+	return l.Spec.AcquireTime == nil
 }
 
 func annotationsContain(have, want map[string]string) bool {

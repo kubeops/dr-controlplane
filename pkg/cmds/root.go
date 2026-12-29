@@ -46,6 +46,7 @@ func NewRootCmd() *cobra.Command {
 	rootCmd.AddCommand(newCmdAddonManager())
 	rootCmd.AddCommand(newCmdStatus())
 	rootCmd.AddCommand(newCmdSwitchover())
+	rootCmd.AddCommand(newCmdInitialDC())
 
 	return rootCmd
 }
