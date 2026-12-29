@@ -80,6 +80,23 @@ const (
 	// Unset (the default, and for every group without dependencies) leaves
 	// contention unchanged.
 	AnnFollowDC = "dr.open-cluster-management.io/follow-dc"
+
+	// AnnInitialDC names the data center that becomes active when the scope is
+	// first bootstrapped, from the PlacementPolicy's
+	// failoverPolicy.initialActiveDC. The topology controller stamps it once,
+	// when it creates the Lease or while the Lease was never held, and never
+	// changes it afterwards; only the CLI (dc-dr initial-dc) rewrites it, and
+	// only before AnnBootstrapComplete is set. Until then a Member that is
+	// neither the named DC nor the current holder does not contend, so a fresh
+	// database is initialized in exactly one data center (F-DUALINIT). A value
+	// naming a non-Member is ignored, like follow-dc and handoff-to.
+	AnnInitialDC = "dr.open-cluster-management.io/initial-dc"
+
+	// AnnBootstrapComplete is an RFC3339 time set once by the hub orchestrator
+	// when every database of the scope is bootstrapped and a standby DC holds a
+	// copy. It turns the AnnInitialDC gate off: from then on every Member
+	// contends as usual, with no preference for the initial DC.
+	AnnBootstrapComplete = "dr.open-cluster-management.io/bootstrap-complete"
 )
 
 // OverrideConfigMapSuffix names the human owned break glass override ConfigMap

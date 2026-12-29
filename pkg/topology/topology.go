@@ -26,6 +26,8 @@ import (
 
 	"kubeops.dev/dr-controlplane/pkg/leases"
 	appsv1 "kubeops.dev/petset/apis/apps/v1"
+
+	"k8s.io/klog/v2"
 )
 
 // ScopeTopology is the resolved set of data centers for one trigger scope.
@@ -34,6 +36,16 @@ type ScopeTopology struct {
 	Members   []string // primary eligible, the Lease candidates
 	Arbiters  []string // vote only, no data, never primary
 	Witnesses []string // data bearing, never primary
+
+	// InitialActiveDC is the scope's failoverPolicy.initialActiveDC, empty when
+	// no PlacementPolicy of the scope sets one. When several disagree, the first
+	// (oldest PlacementPolicy, then by name) wins; see InitialActiveDCConflicts.
+	InitialActiveDC string
+	// InitialActiveDCConflicts lists the PlacementPolicies whose
+	// initialActiveDC disagrees with InitialActiveDC. Reported, never acted on.
+	InitialActiveDCConflicts []string
+	// initialActiveDCFrom is the PlacementPolicy InitialActiveDC came from.
+	initialActiveDCFrom string
 }
 
 // AllClusters returns every data center participating in the scope.
@@ -141,6 +153,23 @@ func (t *Topology) add(pp *appsv1.PlacementPolicy) error {
 		st = &ScopeTopology{Scope: scope}
 		t.Scopes[name] = st
 	}
+	if dc := csc.FailoverPolicy.InitialActiveDC; dc != "" {
+		switch {
+		case !csc.IsMemberDC(dc):
+			// The CRD and the PetSet webhook reject this; an older CRD may not.
+			// Ignore the value, keep the policy.
+			klog.ErrorS(nil, "ignoring failoverPolicy.initialActiveDC that is not a Member of its own PlacementPolicy",
+				"placementPolicy", pp.Name, "initialActiveDC", dc, "lease", name)
+		case st.InitialActiveDC == "":
+			st.InitialActiveDC = dc
+			st.initialActiveDCFrom = pp.Name
+		case st.InitialActiveDC != dc:
+			st.InitialActiveDCConflicts = append(st.InitialActiveDCConflicts, pp.Name)
+			klog.ErrorS(nil, "PlacementPolicies of one failover scope disagree on initialActiveDC; keeping the first",
+				"lease", name, "kept", st.InitialActiveDC, "keptFrom", st.initialActiveDCFrom,
+				"ignored", dc, "ignoredFrom", pp.Name)
+		}
+	}
 	for i := range csc.DistributionRules {
 		r := &csc.DistributionRules[i]
 		switch r.Role {
@@ -157,10 +186,22 @@ func (t *Topology) add(pp *appsv1.PlacementPolicy) error {
 
 // Derive builds a Topology from a set of PlacementPolicies. It returns the
 // topology plus any per policy validation errors (a bad policy is skipped, not fatal).
+//
+// Policies are visited oldest first (creationTimestamp, then name), so when the
+// PlacementPolicies of one scope disagree on initialActiveDC the choice is
+// stable: the oldest wins and the rest are logged as conflicts.
 func Derive(pps []*appsv1.PlacementPolicy) (*Topology, []error) {
 	t := NewTopology()
 	var errs []error
-	for _, pp := range pps {
+	ordered := append([]*appsv1.PlacementPolicy{}, pps...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		ti, tj := ordered[i].CreationTimestamp, ordered[j].CreationTimestamp
+		if !ti.Equal(&tj) {
+			return ti.Before(&tj)
+		}
+		return ordered[i].Name < ordered[j].Name
+	})
+	for _, pp := range ordered {
 		if err := t.add(pp); err != nil {
 			errs = append(errs, err)
 		}
