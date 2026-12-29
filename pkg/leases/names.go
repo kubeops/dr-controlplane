@@ -20,7 +20,13 @@ limitations under the License.
 // contends for them), and the client library (which reads them).
 package leases
 
-import "strings"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
+)
 
 const (
 	// DefaultNamespace is where all coordination Leases live.
@@ -117,6 +123,78 @@ const OverrideConfigMapSuffix = "-override"
 // pg-coordinator fence's mirror constant byte for byte, same convention as
 // OverrideConfigMapSuffix above.
 const StandbyHoldConfigMapSuffix = "-standby-hold"
+
+// High-water LSN transport (DC-DR Postgres, the "high-water gate").
+//
+// The active DC's coordinator reports its primary's flushed WAL position in a
+// ConfigMap on its own spoke (label HighWaterConfigMapLabel=true, in the marker
+// namespace). The agent of the DC that holds the scope's primary DC Lease
+// mirrors each record onto that Lease as the annotation
+// HighWaterAnnotationPrefix+<k>, and every agent projects every such annotation
+// into its marker ConfigMap as data key HighWaterMarkerKeyPrefix+<k>. A
+// promoting coordinator in another DC compares the record with its own end of
+// WAL. The agent only transports the record; it never acts on it.
+//
+// <k> is derived from the database namespace and name by HighWaterKey. The
+// coordinator (pg-coordinator) and the hub operator (kubedb/postgres) derive
+// the same key by convention, so keep all three in sync by hand.
+const (
+	// HighWaterAnnotationPrefix prefixes the per database high-water record on
+	// a primary DC Lease. Agents never remove these annotations; the hub
+	// operator removes one when its database is deleted.
+	HighWaterAnnotationPrefix = "hw.dr.kubedb.com/"
+
+	// HighWaterMarkerKeyPrefix prefixes the per database high-water record in a
+	// spoke marker ConfigMap's data.
+	HighWaterMarkerKeyPrefix = "hw."
+
+	// HighWaterConfigMapLabel selects the coordinator written high-water report
+	// ConfigMaps on a spoke; the value is "true".
+	HighWaterConfigMapLabel = "dr.kubedb.com/high-water"
+
+	// highWaterHashPrefix marks a key derived from a hash, used when
+	// <ns>.<name> does not fit an annotation name part.
+	highWaterHashPrefix = "h-"
+)
+
+// HighWaterKey returns the <k> for database ns/name: "<ns>.<name>" when that is
+// a valid annotation name part (at most 63 characters), otherwise
+// "h-" + the first 16 hex characters of sha256("<ns>/<name>").
+func HighWaterKey(ns, name string) string {
+	k := ns + "." + name
+	if len(validation.IsQualifiedName(k)) == 0 {
+		return k
+	}
+	sum := sha256.Sum256([]byte(ns + "/" + name))
+	return highWaterHashPrefix + hex.EncodeToString(sum[:])[:16]
+}
+
+// HighWaterAnnotation returns the Lease annotation key for database ns/name.
+func HighWaterAnnotation(ns, name string) string {
+	return HighWaterAnnotationPrefix + HighWaterKey(ns, name)
+}
+
+// HighWaterMarkerKey returns the marker ConfigMap data key for key k.
+func HighWaterMarkerKey(k string) string {
+	return HighWaterMarkerKeyPrefix + k
+}
+
+// HighWaterAnnotations returns the high-water records on a Lease, keyed by <k>
+// (the annotation key without HighWaterAnnotationPrefix). Nil when there are none.
+func HighWaterAnnotations(ann map[string]string) map[string]string {
+	var out map[string]string
+	for key, v := range ann {
+		k, ok := strings.CutPrefix(key, HighWaterAnnotationPrefix)
+		if !ok || k == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[k] = v
+	}
+	return out
+}
 
 const (
 	// LabelManagedBy marks the Leases this service owns.

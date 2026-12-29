@@ -49,6 +49,7 @@ type Agent struct {
 	electors    map[string]*scopeElector // keyed by primary Lease name
 	holders     map[string]markerState   // keyed by primary Lease name
 	standbyHold map[string]bool          // keyed by primary Lease name, see standbyhold.go
+	hwLastPatch map[string]time.Time     // keyed by primary Lease name, see highwater.go
 
 	// lastHealthOK is the UnixNano of the last SUCCESSFUL health Lease renewal, i.e. the
 	// last time this agent could actually reach the coordination control plane. Seeded at
@@ -164,11 +165,15 @@ func (a *Agent) noteHealthOK() { a.lastHealthOK.Store(time.Now().UnixNano()) }
 // DC (if any) the hub has asked to quiesce for a planned switchover. It also
 // carries the observed override-hold annotation so the override reconciler can
 // decide from the informer view instead of an uncached hub Get per scope per tick.
+// acquired is the Lease acquireTime and hw the Lease's high-water records keyed
+// by <k> (see highwater.go); hw is replaced, never mutated, on each observation.
 type markerState struct {
 	dc           string
 	renew        time.Time
 	quiesce      string
 	overrideHold string
+	acquired     time.Time
+	hw           map[string]string
 }
 
 // New builds an Agent. aux is an optional second clientset for the
@@ -185,6 +190,7 @@ func New(opts Options, cs, aux kubernetes.Interface, metrics *Metrics) *Agent {
 		electors:    map[string]*scopeElector{},
 		holders:     map[string]markerState{},
 		standbyHold: map[string]bool{},
+		hwLastPatch: map[string]time.Time{},
 	}
 	a.noteHealthOK()
 	return a
@@ -279,6 +285,7 @@ func (a *Agent) onDelete(obj any) {
 	e := a.electors[l.Name]
 	delete(a.electors, l.Name)
 	delete(a.holders, l.Name)
+	delete(a.hwLastPatch, l.Name)
 	a.mu.Unlock()
 	if e != nil {
 		e.stop()
@@ -350,8 +357,14 @@ func (a *Agent) reconcile(l *coordinationv1.Lease) {
 	// Carry a planned switchover quiesce request through to the marker so the active
 	// DC's coordinator can hold its primary read only while the target catches up.
 	quiesce := l.Annotations[leases.AnnQuiesce]
+	var acquired time.Time
+	if l.Spec.AcquireTime != nil {
+		acquired = l.Spec.AcquireTime.Time
+	}
+	// The high-water records ride the marker projection to every DC (highwater.go).
+	hw := leases.HighWaterAnnotations(l.Annotations)
 	a.mu.Lock()
-	a.holders[l.Name] = markerState{dc: holder, renew: renew, quiesce: quiesce, overrideHold: overrideHold}
+	a.holders[l.Name] = markerState{dc: holder, renew: renew, quiesce: quiesce, overrideHold: overrideHold, acquired: acquired, hw: hw}
 	a.mu.Unlock()
 
 	// Once the target holds the Lease, the holder clears the handoff annotation
