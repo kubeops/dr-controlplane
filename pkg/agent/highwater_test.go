@@ -155,13 +155,30 @@ func TestHighWaterMirrorDecision(t *testing.T) {
 			name:     "report from before this DC acquired the Lease: left out",
 			holder:   "dc-a",
 			observed: map[string]string{"demo.pg": "from-dc-b"},
-			reports:  []highWaterReport{rep("demo.pg", "dc-a", "stale", acquired.Add(-time.Hour))},
+			reports:  []highWaterReport{rep("demo.pg", "dc-a", "stale", acquired.Add(-2*time.Second))},
 		},
 		{
 			name:    "report in the same second as the acquisition: kept",
 			holder:  "dc-a",
 			reports: []highWaterReport{rep("demo.pg", "dc-a", "v1", acquired.Truncate(time.Second))},
 			want:    map[string]string{"demo.pg": "v1"},
+		},
+		{
+			name:    "report older than the max report age: left out",
+			holder:  "dc-a",
+			reports: []highWaterReport{rep("demo.pg", "dc-a", "v1", now.Add(-highWaterMaxReportAge-time.Second))},
+		},
+		{
+			name:    "report exactly at the max report age: kept",
+			holder:  "dc-a",
+			reports: []highWaterReport{rep("demo.pg", "dc-a", "v1", now.Add(-highWaterMaxReportAge))},
+			want:    map[string]string{"demo.pg": "v1"},
+		},
+		{
+			name:     "stale report of a deleted database is not put back",
+			holder:   "dc-a",
+			observed: map[string]string{},
+			reports:  []highWaterReport{rep("demo.deleted", "dc-a", "d1", now.Add(-time.Hour))},
 		},
 		{
 			name:    "report naming another DC: left out",
@@ -191,8 +208,8 @@ func TestHighWaterMirrorDecision(t *testing.T) {
 		})
 	}
 
-	// A Lease without an acquireTime does not filter by recordedAt.
-	got := highWaterMirrorDecision("dc-a", "dc-a", time.Time{}, nil, []highWaterReport{rep("demo.pg", "dc-a", "v1", acquired.Add(-time.Hour))}, time.Time{}, now)
+	// A Lease without an acquireTime does not filter by acquisition, only by age.
+	got := highWaterMirrorDecision("dc-a", "dc-a", time.Time{}, nil, []highWaterReport{rep("demo.pg", "dc-a", "v1", acquired.Add(-5*time.Minute))}, time.Time{}, now)
 	if !maps.Equal(got, map[string]string{"demo.pg": "v1"}) {
 		t.Fatalf("zero acquireTime: got %v", got)
 	}

@@ -58,6 +58,14 @@ import (
 // highWaterMinPatchInterval bounds the high-water Lease patches per scope.
 const highWaterMinPatchInterval = 5 * time.Second
 
+// highWaterMaxReportAge is how old a report may be, by this agent's clock, and
+// still be mirrored. The coordinator rewrites its report at least every 60 s
+// even when nothing changed (a heartbeat with a fresh recordedAt), so an older
+// report means no primary is writing it any more, for example a report
+// ConfigMap left on the spoke after its database was deleted. The coordinator
+// and the agent run in the same DC, so no cross DC clock is compared.
+const highWaterMaxReportAge = 10 * time.Minute
+
 // Data keys of a coordinator high-water report ConfigMap.
 const (
 	hwDataScope       = "scope"
@@ -169,6 +177,9 @@ func parseHighWaterReport(data map[string]string) (highWaterReport, error) {
 //   - Own DC only: a report naming another DC is left out. The ConfigMap lives
 //     on this DC's spoke, so it can only be this DC's primary talking; a record
 //     carrying another DC's name would make that DC's coordinator skip the gate.
+//   - Freshness: a report recorded more than highWaterMaxReportAge before now
+//     is left out, so a report nobody heartbeats any more (a deleted database)
+//     is not put back after the hub operator removes its annotation.
 //   - Change only: a report whose value equals the observed annotation is left out.
 //   - Rate limit: nothing is written within highWaterMinPatchInterval of the
 //     last write for this scope.
@@ -185,6 +196,9 @@ func highWaterMirrorDecision(holder, dc string, acquired time.Time, observed map
 	newest := map[string]highWaterReport{}
 	for _, r := range reports {
 		if r.dc != dc {
+			continue
+		}
+		if now.Sub(r.at) > highWaterMaxReportAge {
 			continue
 		}
 		if !acquired.IsZero() && r.at.Before(cutoff) {
