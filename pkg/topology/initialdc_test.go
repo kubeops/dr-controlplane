@@ -31,8 +31,8 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-func groupFP(group, initialDC string) *appsv1.FailoverPolicy {
-	return &appsv1.FailoverPolicy{FailoverGroupRef: &core.LocalObjectReference{Name: group}, InitialActiveDC: initialDC}
+func groupFP(initialDC string) *appsv1.FailoverPolicy {
+	return &appsv1.FailoverPolicy{FailoverGroupRef: &core.LocalObjectReference{Name: "g"}, InitialActiveDC: initialDC}
 }
 
 func ppAt(name string, created time.Time, fp *appsv1.FailoverPolicy) *appsv1.PlacementPolicy {
@@ -42,7 +42,7 @@ func ppAt(name string, created time.Time, fp *appsv1.FailoverPolicy) *appsv1.Pla
 }
 
 func TestDeriveInitialActiveDC(t *testing.T) {
-	topo, errs := Derive([]*appsv1.PlacementPolicy{ppAt("pg", time.Now(), groupFP("g", "dc-b"))})
+	topo, errs := Derive([]*appsv1.PlacementPolicy{ppAt("pg", time.Now(), groupFP("dc-b"))})
 	if len(errs) != 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
@@ -56,10 +56,10 @@ func TestDeriveInitialActiveDCConflictKeepsFirst(t *testing.T) {
 	t0 := time.Now()
 	// Listed newest first: the oldest policy must still win.
 	pps := []*appsv1.PlacementPolicy{
-		ppAt("newer", t0.Add(2*time.Minute), groupFP("g", "dc-a")),
-		ppAt("empty", t0.Add(time.Minute), groupFP("g", "")),
-		ppAt("same", t0.Add(3*time.Minute), groupFP("g", "dc-b")),
-		ppAt("oldest", t0, groupFP("g", "dc-b")),
+		ppAt("newer", t0.Add(2*time.Minute), groupFP("dc-a")),
+		ppAt("empty", t0.Add(time.Minute), groupFP("")),
+		ppAt("same", t0.Add(3*time.Minute), groupFP("dc-b")),
+		ppAt("oldest", t0, groupFP("dc-b")),
 	}
 	topo, errs := Derive(pps)
 	if len(errs) != 0 {
@@ -73,14 +73,14 @@ func TestDeriveInitialActiveDCConflictKeepsFirst(t *testing.T) {
 		t.Fatalf("conflicts = %v, want [newer]", st.InitialActiveDCConflicts)
 	}
 	// Same creation time: name order decides.
-	topo, _ = Derive([]*appsv1.PlacementPolicy{ppAt("b", t0, groupFP("g", "dc-a")), ppAt("a", t0, groupFP("g", "dc-b"))})
+	topo, _ = Derive([]*appsv1.PlacementPolicy{ppAt("b", t0, groupFP("dc-a")), ppAt("a", t0, groupFP("dc-b"))})
 	if got := topo.Scopes["primary-dc-g"].InitialActiveDC; got != "dc-b" {
 		t.Fatalf("initialActiveDC = %q, want dc-b from policy a", got)
 	}
 }
 
 func TestDeriveIgnoresNonMemberInitialActiveDC(t *testing.T) {
-	topo, errs := Derive([]*appsv1.PlacementPolicy{ppAt("pg", time.Now(), groupFP("g", "dc-c"))})
+	topo, errs := Derive([]*appsv1.PlacementPolicy{ppAt("pg", time.Now(), groupFP("dc-c"))})
 	if len(errs) != 0 {
 		t.Fatalf("a bad initialActiveDC must not reject the policy: %v", errs)
 	}
