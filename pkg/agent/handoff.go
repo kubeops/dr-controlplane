@@ -71,6 +71,14 @@ import (
 //     are ready. followIsMember guards a stale value the same way handoff does:
 //     a follow-dc naming a non-Member is ignored rather than leaving the scope
 //     with no possible primary.
+//   - initial-dc (leases.AnnInitialDC, the scope's first active DC) defers
+//     every Member that is neither the named DC nor the current holder until
+//     the hub stamps leases.AnnBootstrapComplete, so a fresh database runs
+//     initdb in exactly one data center (F-DUALINIT). It sits after the
+//     handoff target check, so an explicit switchover still wins, and before
+//     follow-dc. initialIsMember guards a stale value the same way: an
+//     initial-dc naming a non-Member is ignored. The holder is never forced out
+//     by it.
 //   - Normally (no pin, no hold) a Member contends.
 //   - During a handoff to another Member, a Member pauses so the target can
 //     acquire. If this DC currently holds the Lease, the reconcile additionally
@@ -82,7 +90,7 @@ import (
 //     removed from the set mid handoff) is ignored. Otherwise every Member would
 //     pause for a target that can never acquire, leaving the scope with no
 //     primary at all.
-func desiredContend(isMember bool, handoffTo, holder, dc string, handoffTargetIsMember bool, overrideHold string, standbyHold bool, followDC string, followIsMember bool) bool {
+func desiredContend(isMember bool, handoffTo, holder, dc string, handoffTargetIsMember bool, overrideHold string, standbyHold bool, followDC string, followIsMember bool, initialDC string, initialIsMember, bootstrapComplete bool) bool {
 	if !isMember {
 		return false
 	}
@@ -94,6 +102,9 @@ func desiredContend(isMember bool, handoffTo, holder, dc string, handoffTargetIs
 	}
 	if handoffTo == dc && handoffTargetIsMember {
 		return true
+	}
+	if initialDC != "" && initialIsMember && !bootstrapComplete && initialDC != dc && holder != dc {
+		return false
 	}
 	if followDC != "" && followIsMember && followDC != dc && holder != dc {
 		return false
